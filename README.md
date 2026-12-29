@@ -1,6 +1,6 @@
 # USBKeep
 
-USBKeep is a Windows utility that keeps USB input devices active and periodically reports their connection state. It runs as a hidden background task, sends synthetic Scroll Lock key events at a ten-second interval, and provides a terminal-based live monitor.
+USBKeep is a Windows utility that keeps USB input devices active and periodically reports their connection state. It runs as a hidden background task, sends read-only USB/HID report requests to detected input devices at a ten-second interval, and provides a terminal-based live monitor and system-tray menu.
 
 The project is distributed as a single self-extracting batch file:
 
@@ -15,18 +15,21 @@ USBKeep is intended to reduce or prevent USB input-device inactivity on systems 
 - stop responding after a period of inactivity; or
 - lose or delay input until a key is pressed.
 
-The daemon sends a pair of Scroll Lock key-down/key-up events every ten seconds. It temporarily checks the Scroll Lock state and restores it with a final tap if the first pair changed the state.
+The daemon enumerates present HID input interfaces and issues read-only `HidD_GetFeature` / `HidD_GetInputReport` requests to each openable keyboard, mouse, and HID collection every ten seconds. These requests generate actual host-to-device USB traffic, which resets the port's idle timer, without changing LEDs, lock state, or any device setting.
 
-This is a Windows-level input signal, not a USB protocol command or a guarantee that every USB device or system configuration will remain awake.
+Synthetic Windows key events (such as Scroll Lock taps) only enter the OS input queue and never reach a physical USB device, so USBKeep does not use them. An optional elevated `power` command disables Windows USB selective suspend and per-device USB power saving for stubborn ports.
+
+USB traffic can keep a USB receiver and port awake, but it cannot force a battery-powered wireless mouse or keyboard to stay awake if the peripheral itself sleeps on radio inactivity.
 
 ## Features
 
-- Hidden background daemon
+- Hidden background daemon with system-tray menu
 - Automatic start for the current Windows user
 - Live console monitor
-- Device discovery through Windows PnP APIs
+- Device discovery through Windows PnP and SetupAPI HID enumeration
 - Keyboard and mouse/HID presence tracking
-- Burst, tap, and per-device statistics
+- Burst, HID report, and per-device statistics
+- Optional elevated command to disable USB power saving
 - Atomic state updates in `state.json`
 - Timestamped event log with automatic log-size limiting
 - Single-instance protection
@@ -42,7 +45,7 @@ This is a Windows-level input signal, not a USB protocol command or a guarantee 
 - PnP device information access
 - A console that supports PowerShell and ANSI-independent console formatting
 
-Administrator access is not required. USBKeep installs only under `HKCU` and `%LOCALAPPDATA%` for the current user.
+Administrator access is not required for installation or normal operation; USBKeep installs only under `HKCU` and `%LOCALAPPDATA%` for the current user. The optional `power` command requests elevation to change machine-wide USB power settings.
 
 ## Installation
 
@@ -83,12 +86,12 @@ The live monitor refreshes every 500 milliseconds and displays:
 - daemon running or stopped status;
 - daemon start time and uptime;
 - update time;
-- signal burst and tap totals;
-- detected keyboard count;
-- connected and disconnected HID devices;
+- signal burst and HID report totals (including accepted reports);
+- detected keyboard and mouse counts;
+- connected and disconnected HID devices with per-device report counters;
 - recent disappear and return events.
 
-The view refreshes automatically. Press `Q` or `Esc` to leave the monitor.
+The view refreshes automatically. Press `Q` or `Esc` to leave the monitor, or `P` to run the elevated USB power-saving fix.
 
 ## Commands
 
@@ -98,6 +101,7 @@ The view refreshes automatically. Press `Q` or `Esc` to leave the monitor.
 | `usbkeep.bat install` | Installs USBKeep and enables startup for the current user. |
 | `usbkeep.bat uninstall` | Stops USBKeep and removes its per-user installation. |
 | `usbkeep.bat status` | Prints installation, daemon, startup, log, and signal status. |
+| `usbkeep.bat power` | Requests elevation and disables USB selective suspend and per-device USB power saving. |
 
 ### Status Example
 
@@ -106,7 +110,7 @@ USBKeep : Running
 Installed: Yes
 Run key  : "wscript.exe" "%LOCALAPPDATA%\usbkeep\launch.vbs"
 Log      : C:\Users\<user>\AppData\Local\usbkeep\log.txt (1234 bytes)
-Signals  : 123 bursts / 246 taps (1 keyboard(s))
+Signals  : 123 bursts / 246 HID reports (98 accepted) (1 keyboard(s), 2 mouse(s))
 ```
 
 ## How It Works
@@ -118,21 +122,21 @@ The batch file is the public entry point. It stores the extracted PowerShell scr
 - `install` creates startup and user-path entries.
 - `uninstall` removes the daemon, startup entry, shim, and application files.
 - `status` reports the installation and runtime state.
-- `run` owns the daemon loop.
+- `power` / `power-apply` disable Windows USB power saving (with elevation).
+- `run` owns the daemon loop and the system-tray icon.
 - `ui` renders the live terminal monitor.
 
 The daemon:
 
 1. Acquires a named Windows mutex to prevent multiple instances.
-2. Uses `keybd_event` to send Scroll Lock key-down and key-up events.
-3. Sends two taps, waits 100 milliseconds, and sends them again.
-4. Checks whether the Scroll Lock lock state changed.
-5. Sends a third tap if needed to restore the original state.
-6. Waits so the next burst begins approximately ten seconds after its previous start.
-7. Enumerates present keyboard and HID input devices through `Get-PnpDevice`.
-8. Updates state and logs device disappear/return events.
+2. Enumerates present HID device interfaces through SetupAPI (`HidD_GetHidGuid`) and maps each interface to its PnP `InstanceId`.
+3. Opens each HID collection with read access and sends `HidD_GetFeature` / `HidD_GetInputReport` requests to generate USB bus traffic.
+4. Enumerates present keyboard and HID input devices through `Get-PnpDevice`.
+5. Counts reports sent, accepted, and blocked per detected keyboard or mouse.
+6. Updates state and logs device disappear/return events.
+7. Waits so the next burst begins approximately ten seconds after its previous start.
 
-Device detection considers devices in the PnP classes `Keyboard`, `Mouse`, and `HIDClass`. HID devices are included only when their name appears to represent a keyboard, mouse, pointing device, or HID-compliant input device.
+Device detection considers devices in the PnP classes `Keyboard`, `Mouse`, and `HIDClass`. HID devices are included only when their name appears to represent a keyboard, mouse, pointing device, touch pad, or HID-compliant input device. USB devices are keyed by VID/PID; built-in devices without a VID/PID (such as PS/2 or I2C touchpads) are keyed by their PnP `InstanceId` and monitored for presence, but only devices with an accessible HID interface can receive HID reports.
 
 ## Installation Layout
 
@@ -177,18 +181,18 @@ The state file contains:
 - last update time;
 - total signal bursts;
 - total taps;
-- keyboard count;
-- per-device VID/PID;
+- keyboard and mouse counts;
+- per-device VID/PID or PnP instance key;
 - device friendly name;
 - presence status;
-- signal and tap counters;
+- HID report, accepted-report, and blocked counters;
 - last-seen timestamp.
 
 The file is replaced atomically where the operating system permits it.
 
 ### `log.txt`
 
-The log records only PnP disappearance and return events:
+The log records PnP disappearance and return events, plus power-fix summaries:
 
 ```text
 2026-12-26 20:10:00 | DISAPPEARED | VID_046D&PID_C52B | USB Receiver
@@ -254,9 +258,11 @@ Confirm that the device is:
 
 The monitor does not enumerate storage devices, network adapters, cameras, or unrelated PnP categories.
 
-### The Scroll Lock indicator changes
+### Devices still disconnect
 
-USBKeep intentionally detects the initial lock state and sends a corrective tap if the synthetic events change it. However, some virtual machines, remote desktop sessions, device remappers, or accessibility tools may not reflect or isolate keyboard state as expected.
+Run `usbkeep.bat power` (or press `P` in the monitor, or choose **Disable USB Power Saving (Admin)** in the tray) to disable USB selective suspend and the per-device "Allow the computer to turn off this device to save power" option. Replug the affected device or restart once if needed.
+
+Some HID collections are opened exclusively by Windows or protected by ACLs; those show `Blocked` counts and cannot receive HID reports from a non-elevated process. USBKeep sends reports to every other openable collection of the same receiver. If a battery-powered wireless mouse or keyboard goes to sleep on its own radio timeout, host-side USB traffic cannot prevent it; check the device's battery and power-saving settings or use a wired connection.
 
 ### PowerShell or PnP enumeration reports an error
 
@@ -279,7 +285,7 @@ USBKeep:
 - modifies only the current user's startup configuration and user `PATH`;
 - uses a named local mutex to prevent duplicate daemon instances.
 
-The synthetic key events are local OS events. Applications in the foreground may receive or observe them while the daemon is running.
+The HID report requests are read-only local device queries. Windows or device drivers may briefly open the affected HID interfaces while the daemon probes them.
 
 ## Source Structure
 
@@ -304,8 +310,10 @@ On extraction, the PowerShell section is written without a UTF-8 byte-order mark
 
 - The utility has no elevated or machine-wide mode.
 - Device keepalive behavior depends on Windows and the target hardware.
-- It cannot guarantee that firmware, BIOS, USB controllers, or Windows power policies keep every device online.
+- It cannot guarantee that firmware, BIOS, USB controllers, or Windows power policies keep every device online, and it cannot stop a wireless peripheral from entering its own sleep state.
 - The name of a HID device is used to decide whether it belongs in keyboard/mouse-oriented counters.
+- HID interfaces that Windows keeps exclusively open or protects with restrictive ACLs are counted as blocked; disabling USB power saving is the fallback for those devices.
+- `usbkeep.bat power` requires Administrator privileges to modify `HKLM` device power settings.
 - The terminal UI is designed for local console use and may not render correctly in every terminal emulator.
 - `usbkeep.bat status` checks the startup registry entry and installed batch file; `USBKeep : Running` is derived from the daemon mutex.
 
